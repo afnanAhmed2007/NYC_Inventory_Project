@@ -17,7 +17,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 python pipeline.py
-python -m streamlit run app.py --server.port 8765 --server.address 0.0.0.0
+python3 -m streamlit run app.py --server.port 8765 --server.address 0.0.0.0
 ```
 
 The first pipeline run downloads about 1.06 million 311 requests and the pavement file. Later runs reuse the files in `data/raw/`. The database is `data/nyc_infrastructure.sqlite`. Bulk files are not committed.
