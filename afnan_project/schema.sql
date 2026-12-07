@@ -107,3 +107,30 @@ CREATE TABLE load_audit (
   row_count INTEGER,
   note TEXT
 );
+
+CREATE TABLE load_forecast (
+  boro_cd INTEGER NOT NULL REFERENCES community_district(boro_cd),
+  complaint_type TEXT NOT NULL,
+  week_start TEXT NOT NULL,
+  predicted_count REAL NOT NULL,
+  predicted_rate_per_10k REAL,
+  model_name TEXT NOT NULL,
+  is_holdout INTEGER NOT NULL,
+  PRIMARY KEY (boro_cd, complaint_type, week_start)
+);
+
+CREATE TABLE unfixed_score (
+  unique_key TEXT PRIMARY KEY REFERENCES complaint(unique_key),
+  probability REAL NOT NULL,
+  model_name TEXT NOT NULL
+);
+
+CREATE TABLE model_metric (
+  model_name TEXT NOT NULL,
+  metric_name TEXT NOT NULL,
+  metric_value REAL,
+  baseline_value REAL,
+  notes TEXT,
+  PRIMARY KEY (model_name, metric_name)
+);
+

@@ -18,7 +18,6 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
-from sklearn.inspection import permutation_importance
 from sklearn.linear_model import LogisticRegression, PoissonRegressor
 from sklearn.metrics import average_precision_score, mean_absolute_error, roc_auc_score
 from sklearn.preprocessing import StandardScaler
@@ -79,7 +78,51 @@ TYPE_GROUPS = {
     "Street Sign - Missing": "Street Sign",
 }
 
-def _download(url, dest, timeout: int = 240, progress=False): 
+GROUP_ORDER = [
+    "Street Condition", 
+    "Sidewalk Condition", 
+    "Highway Condition",
+    "Curb Condition", 
+    "Bridge Condition",
+    "Street Light Condition",
+    "Traffic Signal Condition",
+    "Street Sign",
+]
+
+COUNT_FEATURES = [
+    "weekofyear",
+    "borough_code",
+    "freeze_thaw_days",
+    "precip",
+    "snow",
+    "share_fair_or_poor",
+    "population",
+    "lag52_filled",
+
+]
+
+BOOST_FEATURES = COUNT_FEATURES + [
+    "lag1",
+    "lag2",
+    "lag4",
+    "roll4",
+    "boro_cd",
+    "type_code",
+    "month",
+]
+
+UNFIXED_FEATURES = [
+    "type_code",
+    "is_pothole",
+    "borough_code",
+    "share_fair_or_poor",
+    "month",
+    "freeze_thaw_days",
+    "precip",
+    "backlog",
+]
+
+def _download(url, dest, timeout: int = 240, progress=False): # download data from the web
     dest.parent.mkdir(parents=True, exist_ok=True)
     temp = dest.with_suffix(dest.suffix + ".part")
 
@@ -107,13 +150,13 @@ def _download(url, dest, timeout: int = 240, progress=False):
             time.sleep(2 ** _)
     raise RuntimeError(f"Download failed for {url[:120]}: {error}")
 
-def _csv_rows(path: Path) -> int:
+def _csv_rows(path: Path) -> int: # count the number of rows in a CSV file
     with path.open(newline="") as handle:
         reader = csv.reader(handle)
         next(reader, None)
         return sum(1 for _ in reader)
 
-def _download_pages(kind, url_for_offset, where, header_token) -> list[Path]: 
+def _download_pages(kind, url_for_offset, where, header_token) -> list[Path]: # download pages from the web
     done = DATA / f"{kind}.done"
     if done.exists(): 
         pages = sorted(DATA.glob(f"{kind}_*.csv"))
@@ -145,7 +188,7 @@ def _download_pages(kind, url_for_offset, where, header_token) -> list[Path]:
 
 
 
-def parse_population_text(text: str) -> pd.DataFrame:
+def parse_population_text(text: str) -> pd.DataFrame: # parse the population text file
     cleaned = text.replace("\f", "\n")
     chunks = re.split(r"(?=(?:Bronx|Brooklyn|Manhattan|Queens|Staten Island) Community District \d+)", cleaned)
     rows = []
@@ -176,7 +219,7 @@ def parse_population_text(text: str) -> pd.DataFrame:
 
     return pd.DataFrame(rows).drop_duplicates("boro_cd")
 
-def url_offset_pavement(where: str, offset: int) -> str:
+def url_offset_pavement(where: str, offset: int) -> str: # create the URL for the pavement data
         query = urllib.parse.urlencode({ 
             "$select": "boroughname,systemrating,locationgeometry_stlength,inspection",
             "$where": where,
@@ -185,7 +228,7 @@ def url_offset_pavement(where: str, offset: int) -> str:
         })
         return "https://data.cityofnewyork.us/resource/6yyb-pb25.csv?" + query
 
-def url_offset_311(where: str, offset: int) -> str:
+def url_offset_311(where: str, offset: int) -> str: # create the URL for the 311 data
         query = urllib.parse.urlencode(
             {
                 "$select": ",".join(
@@ -331,17 +374,17 @@ def convert_timestamp(series: pd.Series) -> pd.Series:
 def week_start(timestamps): 
     return timestamps.dt.to_period("W-SUN").dt.start_time.dt.normalize() # start time = Monday of that week
 
-def last_complete_monday(max_created):
+def last_complete_monday(max_created): # find the last complete Monday
     start = week_start(pd.Series([max_created])).iloc[0]
     if max_created.normalize() < start + pd.Timedelta(days=6):
         return start - pd.Timedelta(days=7)
     return start
 
-def calendar_weeks(last_monday):
+def calendar_weeks(last_monday): # create a list of weeks
     weeks = pd.date_range(FIRST_WEEK, last_monday, freq="W-MON")
     return [week.strftime("%Y-%m-%d") for week in weeks]
 
-def weekly_weather(daily):
+def make_weekly_weather(daily): # create a weekly weather frame
     frame = daily.copy()
     frame["weather_date"] = pd.to_datetime(frame["weather_date"])
     frame["week_start"] = week_start(frame["weather_date"]).dt.strftime("%Y-%m-%d")
@@ -356,6 +399,7 @@ def weekly_weather(daily):
     return grouped
 
 def add_seasonal_weather(weekly, future_weeks):
+
     # Copy last year's week onto a future week the archive does not cover yet.
     frame = weekly.set_index("week_start")
     for week in future_weeks:
@@ -369,14 +413,14 @@ def add_seasonal_weather(weekly, future_weeks):
         frame.loc[week] = copied
     return frame.reset_index()
 
-def round_coordinates(value):
+def round_coordinates(value): # round the coordinates to 5 decimal places
     if isinstance(value, list):
         if value and isinstance(value[0], (int, float)) and not isinstance(value[0], bool):
             return [round(float(item), 5) for item in value]
         return [round_coordinates(item) for item in value]
     return value
 
-def norm_street(value):
+def norm_street(value): # normalize the street names
     if value is None or pd.isna(value):
         return None
     text = re.sub(r"\s+", " ", str(value).upper().strip())
@@ -384,7 +428,7 @@ def norm_street(value):
         return None
     return text[:80]
 
-def short_text(value): 
+def short_text(value): # shorten the text to 80 characters
     if value is None or pd.isna(value): 
         return None
 
@@ -419,10 +463,10 @@ def mark_came_back(frame): # Flag a request when the same cross streets had a cl
             flag[group["_i"].to_numpy()[hit]] = 1
     return flag
 
-def share(band, total, group): 
+def share(band, total, group): # calculate the share of a band
     return float(group.loc[group["band"] == band, "length_ft"].sum()) / total
     
-def rating_band(rating): 
+def rating_band(rating): # map the rating to a band
     if rating is None: 
         return None
     if rating >= 8: 
@@ -576,7 +620,7 @@ def clean_sources(weather, districts, population, pavement_pages, request_pages)
         for step in range(1, 5)
     ]
 
-    weekly = add_seasonal_weather(weekly_weather(weather), future_weeks)
+    weekly = add_seasonal_weather(make_weekly_weather(weather), future_weeks)
 
     return stacked_requests, audit, pavement, districts_frame, weather, weekly, weeks, future_weeks, agencies
 
@@ -772,15 +816,396 @@ def push_database(complaints, audit, pavement, districts, daily_weather, weekly_
     conn.close()
     print(f"database: {DB_PATH}")
 
+def history_count(counts, weeks_back): # get count of a week many weeks back before the current week 
+    index = len(counts) - weeks_back 
+    if index < 0: 
+        return None
+    return float(counts[index])
 
-def train_models(): 
-    return
+def seasonal_count(counts, weeks_ahead):  # get count of complaints last year at this time
+    index = len(counts) - 1 + weeks_ahead - 52 
+    if index < 0 or index >= len(counts): 
+        return None
+
+    return float(counts[index]) 
+
+def weekly_features(conn): # create a weekly dataframe with features that will be train/tested on 
+
+    weekly = pd.read_sql_query( # join the weekly_demand table with the community_district table, district_pavement table, and weather_week table
+         """
+        SELECT w.boro_cd, w.complaint_type, w.week_start, w.complaint_count,
+               d.borough_code, d.population, p.share_fair_or_poor,
+               wx.freeze_thaw_days, wx.precip, wx.snow
+        FROM weekly_demand w
+        JOIN community_district d ON d.boro_cd = w.boro_cd
+        LEFT JOIN district_pavement p ON p.borough_code = d.borough_code
+        LEFT JOIN weather_week wx ON wx.week_start = w.week_start
+        """,
+        conn,
+    )
+
+    weekly = weekly.sort_values(["boro_cd", "complaint_type", "week_start"])
+    grouped = weekly.groupby(["boro_cd", "complaint_type"], sort=False)["complaint_count"]
+
+    # fill weekly dataframe with features
+    weekly["lag1"] = grouped.shift(1)
+    weekly["lag2"] = grouped.shift(2)
+    weekly["lag4"] = grouped.shift(4)
+    weekly["lag52"] = grouped.shift(52)
+    weekly["roll4"] = grouped.transform(lambda series: series.shift(1).rolling(4, min_periods=1).mean())
+    weekly["lag52_filled"] = weekly["lag52"].fillna(weekly["roll4"]).fillna(0) # backup number for missing data
+    stamp = pd.to_datetime(weekly["week_start"])
+    weekly["weekofyear"] = stamp.dt.isocalendar().week.astype(int)
+    weekly["month"] = stamp.dt.month.astype(int)
+
+    codes = {name: index for index, name in enumerate(GROUP_ORDER)}
+    weekly["type_code"] = weekly["complaint_type"].map(codes).astype(int)
+    for column in ("freeze_thaw_days", "precip", "snow", "share_fair_or_poor", "lag1", "lag2", "lag4", "roll4"):
+        weekly[column] = weekly[column].fillna(0)
+    weekly["population"] = weekly["population"].fillna(weekly["population"].median())
+    
+    return weekly
+
+def per_10k(count, population): # calculate the rate per 10,000 population
+    if population and population > 0: 
+        return float(count) * 10000.0 / float(population)
+
+    return None
+def train_count(conn, weeks, future_weeks):
+    # fit both the count models, keep the one that is more accurate and save guesses 
+
+    print("model: training weekly request forecast")
+
+    panel = weekly_features(conn)
+    holdout = set(weeks[-12:]) # latest 12 weeks (used for testing)
+    train, test = panel.loc[panel["week_start"].isin(weeks[4:-12])].copy(), panel.loc[panel["week_start"].isin(holdout)].copy()
+    y_train, y_test = train["complaint_count"].to_numpy(dtype=float), test["complaint_count"].to_numpy(dtype=float)
+    baseline_test = test["lag52_filled"].to_numpy(dtype=float)
+    mae_base = float(mean_absolute_error(y_test, baseline_test))
+
+    scaler = StandardScaler()
+    poisson = PoissonRegressor(alpha=1.0, max_iter=400)
+    poisson.fit(scaler.fit_transform(train[COUNT_FEATURES]), y_train)
+    poisson_test = np.clip(poisson.predict(scaler.transform(test[COUNT_FEATURES])), 0, None)
+    mae_poisson = float(mean_absolute_error(y_test, poisson_test))
+    
+    boosting = HistGradientBoostingRegressor(
+        loss="poisson",
+        learning_rate=0.08,
+        max_iter=200,
+        max_leaf_nodes=31,
+        min_samples_leaf=20,
+        early_stopping=True,
+        random_state=210,
+    )
+    boosting.fit(train[BOOST_FEATURES].to_numpy(dtype=float), y_train)
+    boosting_test = np.clip(boosting.predict(test[BOOST_FEATURES].to_numpy(dtype=float)), 0, None)
+    mae_boost = float(mean_absolute_error(y_test, boosting_test))
+
+    selected = "seasonal_baseline"
+    best = mae_base
+    chosen = baseline_test
+
+    if mae_poisson < best: 
+        selected, best, chosen = "poisson_regression", mae_poisson, poisson_test
+    if mae_boost < best:
+        selected, best, chosen = "hist_gradient_boosting", mae_boost, boosting_test
+    print(f"model: holdout MAE baseline {mae_base:.3f}, poisson {mae_poisson:.3f}, boosting {mae_boost:.3f}; using {selected}")
+
+    forecast = test[["boro_cd", "complaint_type", "week_start", "population"]].copy()
+    forecast["predicted_count"] = chosen
+    forecast["model_name"] = selected
+    forecast["is_holdout"] = 1
+    forecast["predicted_rate_per_10k"] = [
+        per_10k(count, population)
+        for count, population in zip(forecast["predicted_count"], forecast["population"])
+    ]
+
+    rows = list(forecast[["boro_cd", "complaint_type", "week_start", "predicted_count", "predicted_rate_per_10k", "model_name", "is_holdout"]].itertuples(index=False, name=None))
+    counts = {
+        key: group["complaint_count"].to_numpy(dtype=float)
+        for key, group in panel.groupby(["boro_cd", "complaint_type"], sort=False)
+    }
+    latest = (
+        panel.sort_values("week_start")
+        .groupby(["boro_cd", "complaint_type"], as_index=False)
+        .tail(1)
+        .set_index(["boro_cd", "complaint_type"])
+    )
+    weather = pd.read_sql_query("SELECT * FROM weather_week", conn).set_index("week_start")
+    next_week_rows, next_week_keys = [], []
+
+    for (boro_cd, complaint_type), series in counts.items(): 
+
+        info = latest.loc[(boro_cd, complaint_type)]
+        population = float(info["population"])
+
+        for step, week in enumerate(future_weeks, start=1):
+            predicted = seasonal_count(series, step)
+            if predicted is None: 
+                predicted = float(series[-4:].mean())
+
+            if step == 1 and selected != "seasonal_baseline": 
+                wx = weather.loc[week] if week in weather.index else None
+                next_week_rows.append({
+                    "weekofyear": int(pd.Timestamp(week).isocalendar().week),
+                    "borough_code": int(info["borough_code"]),
+                    "freeze_thaw_days": float(wx["freeze_thaw_days"]) if wx is not None else 0.0,
+                    "precip": float(wx["precip"]) if wx is not None else 0.0,
+                    "snow": float(wx["snow"]) if wx is not None else 0.0,
+                    "share_fair_or_poor": float(info["share_fair_or_poor"]),
+                    "population": population,
+                    "lag52_filled": float(seasonal_count(series, 1) or series[-4:].mean()),
+                    "lag1": history_count(series, 1) or 0.0,
+                    "lag2": history_count(series, 2) or 0.0,
+                    "lag4": history_count(series, 4) or 0.0,
+                    "roll4": float(series[-4:].mean()),
+                    "boro_cd": int(boro_cd),
+                    "type_code": int(info["type_code"]),
+                    "month": int(pd.Timestamp(week).month),
+                })
+                next_week_keys.append((int(boro_cd), complaint_type, week, population, selected))
+                continue
+
+            rows.append((int(boro_cd), complaint_type, week, float(predicted), per_10k(predicted, population), "seasonal_baseline", 0))
+    
+    if next_week_rows and selected == "poisson_regression":
+        future_frame = pd.DataFrame(next_week_rows)
+        predicted_next = np.clip(poisson.predict(scaler.transform(future_frame[COUNT_FEATURES])), 0, None)
+    elif next_week_rows and selected == "hist_gradient_boosting": 
+        future_frame = pd.DataFrame(next_week_rows)
+        predicted_next = np.clip(boosting.predict(future_frame[BOOST_FEATURES].to_numpy(dtype=float)), 0, None)
+    else: predicted_next = []
+
+    for (boro_cd, complaint_type, week, population, model_name), value in zip(next_week_keys, predicted_next):
+        rows.append((boro_cd, complaint_type, week, float(value), per_10k(value, population), model_name, 0))
+
+    # insert data into load_forecast
+    conn.executemany(
+        """
+        INSERT INTO load_forecast (
+          boro_cd, complaint_type, week_start, predicted_count, predicted_rate_per_10k, model_name, is_holdout
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        rows,
+    )
+    conn.executemany(
+        "INSERT INTO model_metric (model_name, metric_name, metric_value, baseline_value, notes) VALUES (?, ?, ?, ?, ?)",
+        [
+            ("seasonal_baseline", "mae", mae_base, mae_base, "Last 12 complete weeks. Same district, 52 weeks earlier."),
+            ("poisson_regression", "mae", mae_poisson, mae_base, "Poisson regression on scaled week, weather, pavement, population, and last year."),
+            ("hist_gradient_boosting", "mae", mae_boost, mae_base, "Poisson loss, with short lags and district identity."),
+            ("load_forecast", "selected_model", best, mae_base, selected),
+        ],
+    )
+    conn.commit()
+
+def request_backlog(conn): 
+
+    # access number of opened and closed requests per district per day
+    opened = pd.read_sql_query(
+        """
+        SELECT boro_cd, substr(created_at, 1, 10) AS day, COUNT(*) AS opened
+        FROM complaint 
+        GROUP By 1, 2 
+        """, 
+        conn, 
+    )
+
+    closed = pd.read_sql_query(
+        """
+        SELECT boro_cd, substr(closed_at, 1, 10) AS day, COUNT(*) AS closed
+        FROM complaint 
+        WHERE closed_at IS NOT NULL
+        GROUP BY 1, 2
+        """, 
+        conn
+    )
+
+    frames = []
+
+    # gather backlog data for each district per day
+    for boro_cd, group in opened.groupby("boro_cd"): 
+        index = pd.date_range(group["day"].min(), group["day"].max(), freq="D")
+        opened_daily = group.assign(day = pd.to_datetime(group["day"])).set_index("day")["opened"]
+        closed_group = closed.loc[closed["boro_cd"] == boro_cd]
+
+        if len(closed_group): 
+            closed_daily = closed_group.assign(day=pd.to_datetime(closed_group["day"])).set_index("day")["closed"]
+        else: closed_daily = pd.Series(dtype=float)
+
+        stock = ( opened_daily.reindex(index, fill_value=0).cumsum() - closed_daily.reindex(index, fill_value=0).cumsum()).shift(1).fillna(0).clip(lower=0)
+        frames.append(pd.DataFrame({"boro_cd": int(boro_cd), "day": index.strftime("%Y-%m-%d"), "backlog": stock.to_numpy()}))
+
+    return pd.concat(frames, ignore_index=True)
+
+def sample_labeled(frame, size): 
+
+    # gather a sample of labeled requests for the past-due score model (keep proportions the same as the larger dataset)
+    if len(frame) <= size: return frame
+
+    pieces = []
+
+    for _, group in frame.groupby("left_unfixed"): 
+        take = max(1, int(round(len(group) * size / len(frame))))
+        pieces.append(group.sample(n=min(take, len(group)), random_state=210))
+
+    sample = pd.concat(pieces)
+    if len(sample) > size: sample = sample.sample(n=size, random_state=210)
+
+    return sample
+
+def train_unfixed_score(conn, holdout_start): 
+
+    # fits past-due models and picks the best one, saving probabilities per request as well
+    print("model: training the past-due score")
+
+    complaints = pd.read_sql_query(
+         """
+        SELECT c.unique_key, c.created_at, c.boro_cd, c.borough_code, c.type_group,
+               c.is_pothole, c.left_unfixed, c.week_start,
+               p.share_fair_or_poor, w.freeze_thaw_days, w.precip
+        FROM complaint c
+        LEFT JOIN district_pavement p ON p.borough_code = c.borough_code
+        LEFT JOIN weather_week w ON w.week_start = c.week_start
+        WHERE c.created_at >= ?
+           OR c.left_unfixed IS NOT NULL
+        """,
+        conn,
+        params=[holdout_start],
+    )
+
+    # prepare complaints for training
+    complaints["day"] = complaints["created_at"].str.slice(0,10)
+    complaints["month"] = complaints["created_at"].str.slice(5,7).astype(int)
+    codes = {name: index for index, name in enumerate(GROUP_ORDER)}
+    complaints["type_code"] = complaints["type_group"].map(codes).astype(int)
+    complaints = complaints.merge(request_backlog(conn), on=["boro_cd", "day"], how="left")
+    complaints["backlog"] = complaints["backlog"].fillna(0)
+    for column in ("share_fair_or_poor", "freeze_thaw_days", "precip"):
+        complaints[column] = complaints[column].fillna(0)
+
+    labeled = complaints.loc[complaints["left_unfixed"].notna()].copy()
+    labeled["left_unfixed"] = labeled["left_unfixed"].astype(int)
+    train, test = labeled.loc[labeled["created_at"] < holdout_start], labeled.loc[labeled["created_at"] >= holdout_start]
+    fit = sample_labeled(train, 250_000) # sample 250,000 labeled requests for training
+
+    y_fit, y_test = fit["left_unfixed"].to_numpy(dtype=int), test["left_unfixed"].to_numpy(dtype=int)
+    if len(test) == 0 or len(np.unique(y_test)) < 2:
+        raise RuntimeError("The holdout does not contain both past-due and on-time requests")
+
+    type_rate = fit.groupby("type_group")["left_unfixed"].mean()
+    overall = float(fit["left_unfixed"].mean())
+    baseline = test["type_group"].map(type_rate).fillna(overall).to_numpy(dtype=float)
+    ap_base = float(average_precision_score(y_test, baseline))
+
+    scaler = StandardScaler()
+    logistic = LogisticRegression(max_iter=400, solver="liblinear")
+    logistic.fit(scaler.fit_transform(fit[UNFIXED_FEATURES]), y_fit)
+    logistic_prob = logistic.predict_proba(scaler.transform(test[UNFIXED_FEATURES]))[:, 1]
+    ap_logistic = float(average_precision_score(y_test, logistic_prob))
+    auc_logistic = float(roc_auc_score(y_test, logistic_prob))
+
+    boosting = HistGradientBoostingClassifier(
+        learning_rate=0.08,
+        max_iter=150,
+        max_leaf_nodes=31,
+        min_samples_leaf=40,
+        early_stopping=True,
+        random_state=210,
+    )
+
+    boosting.fit(fit[UNFIXED_FEATURES].to_numpy(dtype=float), y_fit)
+    boost_prob = boosting.predict_proba(test[UNFIXED_FEATURES].to_numpy(dtype=float))[:, 1]
+    ap_boost = float(average_precision_score(y_test, boost_prob))
+    auc_boost = float(roc_auc_score(y_test, boost_prob))
+
+    selected = "type_rate_baseline"
+    best = ap_base
+
+    if ap_logistic > best: 
+        selected, best = "logistic_regression", ap_logistic
+    if ap_boost > best: 
+        selected, best = "hist_gradient_boosting_classifier", ap_boost
+    
+    print(f"model: holdout average precision baseline {ap_base:.3f}, logistic {ap_logistic:.3f}, boosting {ap_boost:.3f}; using {selected}")
+    
+    score_frame = complaints.loc[complaints["created_at"] >= holdout_start].copy()
+    if selected == "logistic_regression": 
+        probability = logistic.predict_proba(scaler.transform(score_frame[UNFIXED_FEATURES]))[:, 1]
+    elif selected == "hist_gradient_boosting_classifier":
+        probability = boosting.predict_proba(score_frame[UNFIXED_FEATURES].to_numpy(dtype=float))[:, 1]
+    else: 
+        probability = score_frame["type_group"].map(type_rate).fillna(overall).to_numpy(dtype=float)
+    
+    conn.executemany(
+        "INSERT INTO unfixed_score (unique_key, probability, model_name) VALUES (?, ?, ?)",
+        list(zip(score_frame["unique_key"], probability, [selected] * len(score_frame))),
+    )
+
+    note = f"Fit on {len(fit):,} labeled requests from before {holdout_start}. Scored on the later weeks."
+    conn.executemany(
+        "INSERT INTO model_metric (model_name, metric_name, metric_value, baseline_value, notes) VALUES (?, ?, ?, ?, ?)",
+        [
+            ("type_rate_baseline", "average_precision", ap_base, ap_base, "Each complaint group's rate before the holdout."),
+            ("logistic_regression", "average_precision", ap_logistic, ap_base, note),
+            ("logistic_regression", "roc_auc", auc_logistic, None, note),
+            ("hist_gradient_boosting_classifier", "average_precision", ap_boost, ap_base, note),
+            ("hist_gradient_boosting_classifier", "roc_auc", auc_boost, None, note),
+            ("unfixed_score", "selected_model", best, ap_base, selected),
+        ],
+    )
+
+    conn.commit()
+
+def train_models(weeks, future_weeks): 
+
+    # connect to the database and fill result tables from trained models
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("PRAGMA foreign_keys = ON")
+
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS load_forecast (
+          boro_cd INTEGER NOT NULL REFERENCES community_district(boro_cd),
+          complaint_type TEXT NOT NULL,
+          week_start TEXT NOT NULL,
+          predicted_count REAL NOT NULL,
+          predicted_rate_per_10k REAL,
+          model_name TEXT NOT NULL,
+          is_holdout INTEGER NOT NULL,
+          PRIMARY KEY (boro_cd, complaint_type, week_start)
+        );
+        CREATE TABLE IF NOT EXISTS unfixed_score (
+          unique_key TEXT PRIMARY KEY REFERENCES complaint(unique_key),
+          probability REAL NOT NULL,
+          model_name TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS model_metric (
+          model_name TEXT NOT NULL,
+          metric_name TEXT NOT NULL,
+          metric_value REAL,
+          baseline_value REAL,
+          notes TEXT,
+          PRIMARY KEY (model_name, metric_name)
+        );
+        """
+    )
+    conn.execute("DELETE FROM load_forecast")
+    conn.execute("DELETE FROM unfixed_score")
+    conn.execute("DELETE FROM model_metric")
+    conn.commit()
+    try:
+        train_count(conn, weeks, future_weeks)
+        train_unfixed_score(conn, weeks[-12])
+    finally:
+        conn.close()
 
 
 if __name__ == "__main__":
     weather, districts, population, pavement_pages, request_pages = load_sources()
     complaints, audit, pavement, districts, daily_weather, weekly_weather, weeks, future_weeks, agencies = clean_sources(weather, districts, population, pavement_pages, request_pages)
     push_database(complaints, audit, pavement, districts, daily_weather, weekly_weather, weeks, future_weeks, agencies)
-    train_models()
+    train_models(weeks, future_weeks)
 
     print("Pipeline completed successfully")
